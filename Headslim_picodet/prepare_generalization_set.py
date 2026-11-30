@@ -1,0 +1,276 @@
+"""Builds ONE single-class "ball" evaluation set from open-source datasets, so the PicoDet models
+can be scored on data they never saw (generalization), with every source kept separate.
+
+Each source becomes a sub-folder (images/<source>/...), so accuracy_analysis.py reports recall per
+source with --group-by dir. Ball classes are mapped to the one class "ball".
+
+Inputs (repeat any of them):
+  --coco "NAME=ANNOTATIONS.json:IMAGE_DIR:Class A,Class B"
+        any COCO-format set; keeps the listed category names. Examples:
+          COCO val2017:   "coco=instances_val2017.json:val2017:sports ball"
+          Open Images V7 exported to COCO with FiftyOne (see below):
+                          "openimages=oi_export/labels.json:oi_export/data:Football,Rugby ball,Volleyball (Ball),Ball"
+  --roboflow "NAME=PATH"
+        a Roboflow COCO export: PATH is a split folder with _annotations.coco.json (e.g. dataset/valid),
+        the json itself, or the dataset root (then valid/ and test/ are used). Class names are mapped
+        to sport groups with SPORT_SYNONYMS (handles duplicates like "Tennis-Ball"/"TennisBall" and
+        Turkish names like "futbol topu"); each group becomes its own folder NAME_<group>, so the
+        report shows recall per sport. Images containing a ball of an excluded group (--include-groups),
+        an ambiguous class, or an unknown class are DROPPED (the model would rightly detect that ball
+        and be charged a false positive). Non-ball classes (people, rim, ...) are ignored.
+        --map "class name=group" fixes or overrides a mapping.
+  --yolo "NAME=IMAGE_DIR:LABEL_DIR:0,1"
+        YOLO-format set (Roboflow export, Dryad sport-ball set); keeps the listed class ids.
+
+    python prepare_generalization_set.py \
+        --coco "coco=coco/annotations/instances_val2017.json:coco/val2017:sports ball" \
+        --coco "openimages=oi_export/labels.json:oi_export/data:Football,Rugby ball,Volleyball (Ball),Ball" \
+        --yolo "roboflow_football=rf/valid/images:rf/valid/labels:0" \
+        --max-per-source 500 --out gen_eval
+    python accuracy_analysis/accuracy_analysis.py --data gen_eval/gen_eval.yaml \
+        --model "Exp-2.1.1=ONNX/picodet_leakyrelu_2026_10_13.onnx:picodet" --group-by dir --no-corruptions \
+        --out gen_report
+
+Getting Open Images V7 as COCO (on a machine with internet; pip install fiftyone):
+    import fiftyone.zoo as foz, fiftyone.types as fot
+    ds = foz.load_zoo_dataset("open-images-v7", split="validation", label_types=["detections"],
+                              classes=["Football", "Rugby ball", "Volleyball (Ball)", "Ball"], max_samples=1000)
+    ds.export(export_dir="oi_export", dataset_type=fot.COCODetectionDataset, label_field="ground_truth")
+
+Rules applied (printed per source):
+  * images are kept only if they contain at least one ball of the listed classes; images with a
+    crowd / group box (COCO iscrowd=1) of a ball class are dropped -- one box over many balls cannot
+    be matched fairly;
+  * every remaining ball box is kept; boxes smaller than --min-box px (original image) are dropped
+    and reported, since a 1-2 px label cannot be scored meaningfully;
+  * images are linked (not copied) unless --copy.
+Note: open datasets are not always labelled exhaustively. An unlabelled ball the model finds counts
+as a false positive, which lowers recall at FPPI=0.05 -- inspect the FP samples before concluding.
+"""
+import argparse
+import json
+import os
+import random
+import shutil
+from collections import defaultdict
+
+from PIL import Image
+
+IMG_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+
+
+# normalised class name -> group. "ignore" = not a ball (box ignored, image kept);
+# "ambiguous" = unclear what it is (image dropped unless --map'ped).
+SPORT_SYNONYMS = {
+    "soccer": "soccer", "soccer ball": "soccer", "soccerball": "soccer", "futbol topu": "soccer",
+    "football": "football", "football ball": "football",
+    "american football": "american_football", "amerikan futbol topu": "american_football",
+    "basketball": "basketball", "basketbol topu": "basketball",
+    "volleyball": "volleyball", "voleybol topu": "volleyball",
+    "rugbyball": "rugby", "rugby ball": "rugby", "rugby": "rugby",
+    "ball": "ball", "balls": "ball", "sport ball": "ball", "sports ball": "ball", "ball orange": "ball",
+    "tennis ball": "tennis", "tennisball": "tennis", "tennis": "tennis",
+    "blueball tong": "other_ball", "purpleball tong": "other_ball", "redball tong": "other_ball",
+    "rattanball": "other_ball", "qua bong hoi": "other_ball",
+    "do": "ambiguous", "xanh": "ambiguous", "0": "ambiguous", "other": "ambiguous", "others": "ambiguous",
+    "objects": "ignore", "people": "ignore", "person": "ignore", "player": "ignore", "players": "ignore",
+    "referee": "ignore", "goalkeeper": "ignore", "rim": "ignore", "hoop": "ignore", "net": "ignore",
+}
+DEFAULT_GROUPS = "soccer,football,american_football,basketball,rugby,volleyball,ball"
+
+
+def _norm(name):
+    return " ".join(name.lower().replace("-", " ").replace("_", " ").split())
+
+
+def from_roboflow(spec, include_groups, overrides):
+    name, path = spec.split("=", 1)
+    name = name.strip()
+    if os.path.isdir(path) and not os.path.exists(os.path.join(path, "_annotations.coco.json")):
+        jsons = [os.path.join(path, sp, "_annotations.coco.json") for sp in ("valid", "test")]
+        jsons = [j for j in jsons if os.path.exists(j)]
+        if not jsons:
+            raise SystemExit(f"[{name}] no valid/ or test/ split with _annotations.coco.json under {path}")
+    else:
+        jsons = [path if path.endswith(".json") else os.path.join(path, "_annotations.coco.json")]
+    syn = dict(SPORT_SYNONYMS)
+    syn.update({_norm(k): v for k, v in overrides.items()})
+    groups = defaultdict(list)
+    stats = defaultdict(int)
+    class_table = {}
+    for j in jsons:
+        d = json.load(open(j))
+        img_dir = os.path.dirname(os.path.abspath(j))
+        cat_group = {}
+        for c in d["categories"]:
+            g = syn.get(_norm(c["name"]), "unknown")
+            cat_group[c["id"]] = g
+            class_table[c["name"]] = g
+        per_img = defaultdict(list)
+        for a in d["annotations"]:
+            per_img[a["image_id"]].append(a)
+        for im in d["images"]:
+            anns = per_img.get(im["id"], [])
+            gs = [cat_group[a["category_id"]] for a in anns]
+            bad = {g for g in gs if g not in include_groups and g != "ignore"}
+            if any(a.get("iscrowd", 0) for a in anns if cat_group[a["category_id"]] in include_groups):
+                stats["dropped: crowd box"] += 1
+                continue
+            if bad:
+                stats["dropped: contains " + "/".join(sorted(bad))] += 1
+                continue
+            balls = [(a["bbox"], cat_group[a["category_id"]]) for a in anns if cat_group[a["category_id"]] in include_groups]
+            if not balls:
+                stats["dropped: no target ball"] += 1
+                continue
+            g = max(set(b[1] for b in balls), key=[b[1] for b in balls].count)   # majority group
+            groups[g].append((os.path.join(img_dir, im["file_name"]), im.get("width"), im.get("height"),
+                              [b[0] for b in balls]))
+    print(f"\n[{name}] class mapping (edit with --map \"class name=group\"):")
+    for cname, g in sorted(class_table.items(), key=lambda kv: (kv[1], kv[0].lower())):
+        flag = "" if g in include_groups or g == "ignore" else "   <- image dropped if present"
+        print(f"   {cname:<24} -> {g}{flag}")
+    print(f"[{name}] " + ", ".join(f"{k}: {v}" for k, v in sorted(stats.items())))
+    return [(f"{name}_{g}", items, {}) for g, items in sorted(groups.items())]
+
+
+def _split_spec(spec, n_parts):
+    name, rest = spec.split("=", 1)
+    parts = rest.split(":")
+    if len(parts) > n_parts:                       # a Windows drive letter or ':' inside a path
+        parts = [":".join(parts[:len(parts) - n_parts + 1])] + parts[len(parts) - n_parts + 1:]
+    return name.strip(), parts
+
+
+def from_coco(spec):
+    name, (ann, img_dir, cats) = _split_spec(spec, 3)
+    want = {c.strip().lower() for c in cats.split(",") if c.strip()}
+    with open(ann) as f:
+        d = json.load(f)
+    cat_ids = {c["id"] for c in d["categories"] if c["name"].lower() in want}
+    missing = want - {c["name"].lower() for c in d["categories"]}
+    if missing:
+        print(f"[{name}] WARNING: categories not found in {ann}: {sorted(missing)}")
+    imgs = {i["id"]: i for i in d["images"]}
+    per_img, crowd = defaultdict(list), set()
+    for a in d["annotations"]:
+        if a["category_id"] not in cat_ids:
+            continue
+        if a.get("iscrowd", 0):
+            crowd.add(a["image_id"])
+            continue
+        per_img[a["image_id"]].append(a["bbox"])
+    out = []
+    for iid, boxes in per_img.items():
+        if iid in crowd:
+            continue
+        im = imgs[iid]
+        out.append((os.path.join(img_dir, im["file_name"]), im.get("width"), im.get("height"), boxes))
+    return name, out, {"dropped_crowd_images": len(crowd & set(per_img))}
+
+
+def from_yolo(spec):
+    name, (img_dir, lbl_dir, ids) = _split_spec(spec, 3)
+    keep = {int(x) for x in ids.split(",") if x.strip()}
+    out = []
+    for fn in sorted(os.listdir(img_dir)):
+        if not fn.lower().endswith(IMG_EXT):
+            continue
+        lp = os.path.join(lbl_dir, os.path.splitext(fn)[0] + ".txt")
+        if not os.path.exists(lp):
+            continue
+        rows = [l.split() for l in open(lp) if l.strip()]
+        rows = [r for r in rows if int(float(r[0])) in keep and len(r) >= 5]
+        if not rows:
+            continue
+        p = os.path.join(img_dir, fn)
+        with Image.open(p) as im:
+            W, H = im.size
+        boxes = [[(float(cx) - float(w) / 2) * W, (float(cy) - float(h) / 2) * H, float(w) * W, float(h) * H]
+                 for _, cx, cy, w, h, *_ in rows]
+        out.append((p, W, H, boxes))
+    return name, out, {}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--coco", action="append", default=[], metavar="NAME=ANN.json:IMG_DIR:CAT,CAT")
+    ap.add_argument("--yolo", action="append", default=[], metavar="NAME=IMG_DIR:LBL_DIR:ID,ID")
+    ap.add_argument("--roboflow", action="append", default=[], metavar="NAME=PATH")
+    ap.add_argument("--include-groups", default=DEFAULT_GROUPS,
+                    help="ball groups to evaluate (--roboflow); images with other ball groups are dropped")
+    ap.add_argument("--map", action="append", default=[], metavar="CLASS NAME=GROUP",
+                    help="override a class mapping, e.g. --map \"football=soccer\" or --map \"do=other_ball\"")
+    ap.add_argument("--min-image-side", type=int, default=0,
+                    help="drop images whose shorter side is below this (e.g. 320 to skip 224x224 thumbnails)")
+    ap.add_argument("--max-per-source", type=int, default=0, help="random sample per source (0 = all)")
+    ap.add_argument("--min-box", type=float, default=3.0, help="drop ball boxes smaller than this (px, original image)")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--copy", action="store_true", help="copy images instead of symlinking")
+    ap.add_argument("--out", default="gen_eval")
+    a = ap.parse_args()
+    if not (a.coco or a.yolo or a.roboflow):
+        ap.error("give at least one --coco, --yolo or --roboflow source")
+    include = {g.strip() for g in a.include_groups.split(",") if g.strip()}
+    overrides = dict(m.split("=", 1) for m in a.map)
+    sources = [from_coco(s) for s in a.coco] + [from_yolo(s) for s in a.yolo]
+    for s in a.roboflow:
+        sources += from_roboflow(s, include, overrides)
+    coco = {"images": [], "annotations": [], "categories": [{"id": 1, "name": "ball"}]}
+    iid = aid = 0
+    rng = random.Random(a.seed)
+    report = []
+    for name, items, extra in sources:
+        if a.max_per_source and len(items) > a.max_per_source:
+            items = rng.sample(items, a.max_per_source)
+        dst_dir = os.path.join(a.out, "images", name)
+        os.makedirs(dst_dir, exist_ok=True)
+        n_img = n_box = n_small = n_missing = n_lowres = 0
+        sides = []
+        for src, W, H, boxes in items:
+            if not os.path.exists(src):
+                n_missing += 1
+                continue
+            if not W or not H:
+                with Image.open(src) as im:
+                    W, H = im.size
+            if min(W, H) < a.min_image_side:
+                n_lowres += 1
+                continue
+            keep = [b for b in boxes if min(b[2], b[3]) >= a.min_box]
+            n_small += len(boxes) - len(keep)
+            if not keep:
+                continue
+            iid += 1
+            fn = f"{name}_{iid:06d}{os.path.splitext(src)[1].lower()}"
+            dst = os.path.join(dst_dir, fn)
+            if not os.path.exists(dst):
+                shutil.copy2(src, dst) if a.copy else os.symlink(os.path.abspath(src), dst)
+            coco["images"].append({"id": iid, "file_name": f"{name}/{fn}", "width": W, "height": H})
+            for x, y, w, h in keep:
+                aid += 1
+                coco["annotations"].append({"id": aid, "image_id": iid, "category_id": 1, "bbox": [x, y, w, h],
+                                            "area": w * h, "iscrowd": 0})
+            n_img += 1
+            n_box += len(keep)
+            sides.append(min(W, H))
+        if n_lowres:
+            extra = dict(extra, dropped_low_res=n_lowres)
+        if sides:
+            extra = dict(extra, median_short_side=int(sorted(sides)[len(sides) // 2]))
+        report.append((name, n_img, n_box, n_small, n_missing, extra))
+
+    with open(os.path.join(a.out, "annotations.json"), "w") as f:
+        json.dump(coco, f)
+    root = os.path.abspath(a.out)
+    with open(os.path.join(a.out, "gen_eval.yaml"), "w") as f:
+        f.write(f"path: {root}\ntrain: images\nval: images\nnames:\n  0: ball\nannotations:\n  val: annotations.json\n")
+    print(f"\n{'source':<22}{'images':>8}{'balls':>8}{'tiny dropped':>14}{'missing files':>15}  other")
+    for name, ni, nb, ns, nm, extra in report:
+        print(f"{name:<22}{ni:>8}{nb:>8}{ns:>14}{nm:>15}  {extra or ''}")
+    print(f"\nwrote {a.out}/gen_eval.yaml, annotations.json, images/<source>/ "
+          f"({len(coco['images'])} images, {len(coco['annotations'])} balls)")
+
+
+if __name__ == "__main__":
+    main()
