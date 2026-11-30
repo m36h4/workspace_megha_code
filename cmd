@@ -5,4 +5,3 @@ python accuracy_analysis/accuracy_analysis.py --data gen_eval/gen_eval.yaml \
     --group-by dir --no-corruptions --out gen_report
 pip install -U roboflow
 
-roboflow --api-key 'V5bHOS1YRTecmiOky6GY' --workspace 'retailpoc' search --export --format 'coco' --dataset 'dataset_generalization' --location ./dataset -- '*'
