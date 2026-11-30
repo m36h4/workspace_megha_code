@@ -19,6 +19,12 @@ Inputs (repeat any of them):
         an ambiguous class, or an unknown class are DROPPED (the model would rightly detect that ball
         and be charged a false positive). Non-ball classes (people, rim, ...) are ignored.
         --map "class name=group" fixes or overrides a mapping.
+  --openimages "NAME=DIR"
+        an Open Images V7 split as FiftyOne downloads it (no FiftyOne database needed), e.g.
+        ~/fiftyone/open-images-v7/validation with data/*.jpg, labels/detections.csv and
+        metadata/classes.csv. Classes are mapped with SPORT_SYNONYMS like --roboflow; images with a
+        group box (IsGroupOf), a drawing (IsDepiction) or an excluded ball class (tennis, golf,
+        cricket) are dropped.
   --yolo "NAME=IMAGE_DIR:LABEL_DIR:0,1"
         YOLO-format set (Roboflow export, Dryad sport-ball set); keeps the listed class ids.
 
@@ -70,6 +76,7 @@ SPORT_SYNONYMS = {
     "rugbyball": "rugby", "rugby ball": "rugby", "rugby": "rugby",
     "ball": "ball", "balls": "ball", "sport ball": "ball", "sports ball": "ball", "ball orange": "ball",
     "tennis ball": "tennis", "tennisball": "tennis", "tennis": "tennis",
+    "volleyball (ball)": "volleyball", "cricket ball": "other_ball", "golf ball": "other_ball",
     "blueball tong": "other_ball", "purpleball tong": "other_ball", "redball tong": "other_ball",
     "rattanball": "other_ball", "qua bong hoi": "other_ball",
     "do": "ambiguous", "xanh": "ambiguous", "0": "ambiguous", "other": "ambiguous", "others": "ambiguous",
@@ -131,6 +138,64 @@ def from_roboflow(spec, include_groups, overrides):
         flag = "" if g in include_groups or g == "ignore" else "   <- image dropped if present"
         print(f"   {cname:<24} -> {g}{flag}")
     print(f"[{name}] " + ", ".join(f"{k}: {v}" for k, v in sorted(stats.items())))
+    return [(f"{name}_{g}", items, {}) for g, items in sorted(groups.items())]
+
+
+def from_openimages(spec, include_groups, overrides):
+    import csv
+    name, root = spec.split("=", 1)
+    name, root = name.strip(), os.path.expanduser(root)
+    det = os.path.join(root, "labels", "detections.csv")
+    cls = os.path.join(root, "metadata", "classes.csv")
+    img_dir = os.path.join(root, "data")
+    for p in (det, cls, img_dir):
+        if not os.path.exists(p):
+            raise SystemExit(f"[{name}] not found: {p}")
+    syn = dict(SPORT_SYNONYMS)
+    syn.update({_norm(k): v for k, v in overrides.items()})
+    mid2name = {}
+    with open(cls, newline="") as f:
+        for row in csv.reader(f):
+            if len(row) >= 2:
+                mid2name[row[0]] = row[1]
+    have = {os.path.splitext(fn)[0]: fn for fn in os.listdir(img_dir)}
+    per_img = defaultdict(list)
+    with open(det, newline="") as f:
+        for r in csv.DictReader(f):
+            if r["ImageID"] in have:
+                per_img[r["ImageID"]].append(r)
+    groups, stats, seen = defaultdict(list), defaultdict(int), {}
+    for iid, rows in per_img.items():
+        balls, bad = [], set()
+        for r in rows:
+            cname = mid2name.get(r["LabelName"], r["LabelName"])
+            g = syn.get(_norm(cname), "ignore")       # Open Images has ~600 classes: unknown = not a ball
+            if g == "ignore":
+                continue
+            seen[cname] = g
+            if g not in include_groups:
+                bad.add(g)
+                continue
+            if r.get("IsGroupOf") == "1":
+                bad.add("group box")
+                continue
+            if r.get("IsDepiction") == "1":
+                bad.add("drawing")
+                continue
+            balls.append((float(r["XMin"]), float(r["YMin"]), float(r["XMax"]), float(r["YMax"]), g))
+        if bad:
+            stats["dropped: contains " + "/".join(sorted(bad))] += 1
+            continue
+        if not balls:
+            continue
+        p = os.path.join(img_dir, have[iid])
+        with Image.open(p) as im:
+            W, H = im.size
+        boxes = [[x1 * W, y1 * H, (x2 - x1) * W, (y2 - y1) * H] for x1, y1, x2, y2, _ in balls]
+        g = max(set(b[4] for b in balls), key=[b[4] for b in balls].count)
+        groups[g].append((p, W, H, boxes))
+    print(f"\n[{name}] ball classes found: " + ", ".join(f"{k} -> {v}" for k, v in sorted(seen.items())))
+    print(f"[{name}] {len(have)} images on disk; " + (", ".join(f"{k}: {v}" for k, v in sorted(stats.items())) or "none dropped"))
     return [(f"{name}_{g}", items, {}) for g, items in sorted(groups.items())]
 
 
@@ -197,6 +262,7 @@ def main():
     ap.add_argument("--coco", action="append", default=[], metavar="NAME=ANN.json:IMG_DIR:CAT,CAT")
     ap.add_argument("--yolo", action="append", default=[], metavar="NAME=IMG_DIR:LBL_DIR:ID,ID")
     ap.add_argument("--roboflow", action="append", default=[], metavar="NAME=PATH")
+    ap.add_argument("--openimages", action="append", default=[], metavar="NAME=DIR")
     ap.add_argument("--include-groups", default=DEFAULT_GROUPS,
                     help="ball groups to evaluate (--roboflow); images with other ball groups are dropped")
     ap.add_argument("--map", action="append", default=[], metavar="CLASS NAME=GROUP",
@@ -209,13 +275,15 @@ def main():
     ap.add_argument("--copy", action="store_true", help="copy images instead of symlinking")
     ap.add_argument("--out", default="gen_eval")
     a = ap.parse_args()
-    if not (a.coco or a.yolo or a.roboflow):
-        ap.error("give at least one --coco, --yolo or --roboflow source")
+    if not (a.coco or a.yolo or a.roboflow or a.openimages):
+        ap.error("give at least one --coco, --yolo, --roboflow or --openimages source")
     include = {g.strip() for g in a.include_groups.split(",") if g.strip()}
     overrides = dict(m.split("=", 1) for m in a.map)
     sources = [from_coco(s) for s in a.coco] + [from_yolo(s) for s in a.yolo]
     for s in a.roboflow:
         sources += from_roboflow(s, include, overrides)
+    for s in a.openimages:
+        sources += from_openimages(s, include, overrides)
     coco = {"images": [], "annotations": [], "categories": [{"id": 1, "name": "ball"}]}
     iid = aid = 0
     rng = random.Random(a.seed)
