@@ -1,20 +1,5 @@
-python - <<'PY'
-import torch
-
-ckpt = torch.load("your_model.pth", map_location="cpu", weights_only=False)
-
-print("Type:", type(ckpt))
-
-if isinstance(ckpt, dict):
-    print("\nKeys:")
-    for k, v in ckpt.items():
-        print(f"  {k}: {type(v)}")
-else:
-    print(ckpt)
-PY
-
-python calc_gmac_thop.py \
-  --config /home/test_mohit/workspace_mohit/nanodet/config/sep7/YOUR_CORRECT_CONFIG.yml \
-  --model /home/test_mohit/workspace_mohit/nanodet/trained_models/sep7/ball_sep7_shf_ch_48/model_best/nanodet_model_best.pth \
-  --height 320 \
-  --width 480
+python prepare_generalization_set.py --roboflow "rf_balls=path/to/roboflow_dataset" --out gen_eval
+python accuracy_analysis/accuracy_analysis.py --data gen_eval/gen_eval.yaml \
+    --model "Exp-2.1.1=ONNX/picodet_leakyrelu_2026_10_13.onnx:picodet" \
+    --model "Exp-3=ONNX/picodet_t1_1118.onnx:picodet" \
+    --group-by dir --no-corruptions --out gen_report
