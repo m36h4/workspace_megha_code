@@ -5,3 +5,12 @@ python accuracy_analysis/accuracy_analysis.py --data gen_eval/gen_eval.yaml \
     --group-by dir --no-corruptions --out gen_report
 pip install -U roboflow
 
+import fiftyone.zoo as foz, fiftyone.types as fot
+ds = foz.load_zoo_dataset("open-images-v7", split="validation", label_types=["detections"],
+                          classes=["Football", "Rugby ball", "Volleyball (Ball)", "Ball"], max_samples=1000)
+ds.export(export_dir="oi_export", dataset_type=fot.COCODetectionDataset, label_field="ground_truth")
+
+python prepare_generalization_set.py \
+    --coco "openimages=oi_export/labels.json:oi_export/data:Football,Rugby ball,Volleyball (Ball),Ball" \
+    --coco "coco=coco/annotations/instances_val2017.json:coco/val2017:sports ball" \
+    --max-per-source 500 --out gen_eval
