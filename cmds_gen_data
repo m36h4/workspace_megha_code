@@ -8,7 +8,11 @@ roboflow download -f coco -l ./gen_sets/rugby retailpoc/rugby-ball-ptzpt-gy6qf/1
 roboflow download -f coco -l ./gen_sets/soccer retailpoc/soccernet-1ae2v-hyfia/1
 roboflow download -f coco -l ./gen_sets/american_football retailpoc/football-detector-xohoz-fz4lq/1
 roboflow download -f coco -l ./gen_sets/basketball retailpoc/fiba-basketball-ju1af/1
+
 python prepare_generalization_set.py \
-    --roboflow "ds1=gen_sets/ds1" --roboflow "ds2=gen_sets/ds2" \
-    --roboflow "ds3=gen_sets/ds3" --roboflow "ds4=gen_sets/ds4" \
-    --balance --out gen_eval_4sports
+  --roboflow gen_sets/basketball \
+  --roboflow gen_sets/soccer \
+  --roboflow gen_sets/american_football \
+  --roboflow gen_sets/rugby \
+  --exclude-like <your training images folder> \
+  --balance --out gen_eval_roboflow
