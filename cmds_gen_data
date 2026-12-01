@@ -1,10 +1,13 @@
 mkdir -p gen_sets
-curl -L "https://universe.roboflow.com/ds/RACg7HNvgE?key=Frm4once3b" > r.zip && unzip -q r.zip -d gen_sets/ds1 && rm r.zip
-curl -L "https://universe.roboflow.com/ds/bk8KjdEsdS?key=wsvKkD8SWB" > r.zip && unzip -q r.zip -d gen_sets/ds2 && rm r.zip
-curl -L "https://universe.roboflow.com/ds/QkdIF6Rmt2?key=UlsTXHTR0f" > r.zip && unzip -q r.zip -d gen_sets/ds3 && rm r.zip
-curl -L "https://universe.roboflow.com/ds/Xq7GV0hu5S?key=0bWYTMa3VJ" > r.zip && unzip -q r.zip -d gen_sets/ds4 && rm r.zip
-find gen_sets -name "_annotations.coco.json"
+mkdir -p gen_sets/rugby /gen_sets/soccer /gen_sets/american_football /gen_sets/basketball
+export ROBOFLOW_API_KEY='iXXOdYQLBgQeA0ktiZTt'
+pip install -U roboflow
 
+
+roboflow download -f coco -l ./gen_sets/rugby retailpoc/rugby-ball-ptzpt-gy6qf/1
+roboflow download -f coco -l ./gen_sets/soccer retailpoc/soccernet-1ae2v-hyfia/1
+roboflow download -f coco -l ./gen_sets/american_football retailpoc/football-detector-xohoz-fz4lq/1
+roboflow download -f coco -l ./gen_sets/basketball retailpoc/fiba-basketball-ju1af/1
 python prepare_generalization_set.py \
     --roboflow "ds1=gen_sets/ds1" --roboflow "ds2=gen_sets/ds2" \
     --roboflow "ds3=gen_sets/ds3" --roboflow "ds4=gen_sets/ds4" \
