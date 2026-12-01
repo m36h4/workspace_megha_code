@@ -83,7 +83,9 @@ SPORT_SYNONYMS = {
     "objects": "ignore", "people": "ignore", "person": "ignore", "player": "ignore", "players": "ignore",
     "referee": "ignore", "goalkeeper": "ignore", "rim": "ignore", "hoop": "ignore", "net": "ignore",
 }
-DEFAULT_GROUPS = "soccer,football,american_football,basketball,rugby,volleyball,ball"
+DEFAULT_GROUPS = "basketball,soccer,american_football,rugby"   # target sports only; images with any other ball are dropped
+# "football" is ambiguous (soccer or American football depending on the source): it is NOT included until
+# you decide, e.g. --map "football=soccer" or --map "football=american_football" (images with it are dropped meanwhile)
 
 
 def _norm(name):
