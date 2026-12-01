@@ -83,6 +83,7 @@ SPORT_SYNONYMS = {
     "objects": "ignore", "people": "ignore", "person": "ignore", "player": "ignore", "players": "ignore",
     "referee": "ignore", "goalkeeper": "ignore", "rim": "ignore", "hoop": "ignore", "net": "ignore",
 }
+BALL_WORDS = ("ball", "topu", "bola", "balon", "pelota", "football", "soccer", "rugby", "basket", "volley", "tennis")
 DEFAULT_GROUPS = "basketball,soccer,american_football,rugby"   # target sports only; images with any other ball are dropped
 # "football" is ambiguous (soccer or American football depending on the source): it is NOT included until
 # you decide, e.g. --map "football=soccer" or --map "football=american_football" (images with it are dropped meanwhile)
@@ -112,7 +113,10 @@ def from_roboflow(spec, include_groups, overrides):
         img_dir = os.path.dirname(os.path.abspath(j))
         cat_group = {}
         for c in d["categories"]:
-            g = syn.get(_norm(c["name"]), "unknown")
+            n = _norm(c["name"])
+            # unknown names: ball-like -> "unknown_ball" (image dropped, name printed so you can --map it);
+            # anything else (Team A, goalie, hoop, ...) is not a ball -> ignored
+            g = syn.get(n) or ("unknown_ball" if any(k in n for k in BALL_WORDS) else "ignore")
             cat_group[c["id"]] = g
             class_table[c["name"]] = g
         per_img = defaultdict(list)
@@ -295,6 +299,9 @@ def main():
                     help="merge all sources into one folder per sport (images/soccer, images/basketball, ...)")
     ap.add_argument("--max-per-sport", type=int, default=0,
                     help="with --by-sport: random sample per sport after merging, to balance the sports (0 = all)")
+    ap.add_argument("--balance", action="store_true",
+                    help="with --by-sport: give every sport the SAME number of images (= the smallest sport), "
+                         "so no sport dominates the overall recall")
     ap.add_argument("--no-dedupe", action="store_true",
                     help="keep near-duplicate images (by default the same frame found in two datasets is kept once)")
     ap.add_argument("--dup-distance", type=int, default=4,
@@ -307,6 +314,8 @@ def main():
     ap.add_argument("--copy", action="store_true", help="copy images instead of symlinking")
     ap.add_argument("--out", default="gen_eval")
     a = ap.parse_args()
+    if a.balance and not a.by_sport:
+        a.by_sport = True                                    # balancing only makes sense per sport
     if not (a.coco or a.yolo or a.roboflow or a.openimages):
         ap.error("give at least one --coco, --yolo, --roboflow or --openimages source")
     include = {g.strip() for g in a.include_groups.split(",") if g.strip()}
@@ -345,6 +354,9 @@ def main():
                 keep_items.append(it)                    # reported as missing below
                 continue
             h = dhash(it[0])
+            if bin(h).count("1") < 6 or bin(h).count("1") > 58:   # almost featureless image: hash not reliable
+                keep_items.append(it)
+                continue
             if len(excl) and _hamming_min(h, excl) <= a.dup_distance:
                 dedup_stats[name][0] += 1
                 continue
@@ -362,9 +374,25 @@ def main():
         for name, items, extra in sources:
             merged[extra.get("_sport", name)] += items
         sources = []
+        cap = a.max_per_sport
+        if a.balance:
+            sizes = {sp: len(it) for sp, it in merged.items()}
+            print("\nimages per sport before balancing: " + ", ".join(f"{k}={v}" for k, v in sorted(sizes.items())))
+            empty = [sp for sp, n in sizes.items() if n == 0]
+            if empty:
+                print(f"WARNING: no images for {', '.join(empty)} -- left out of the test set")
+                for sp in empty:
+                    merged.pop(sp)
+                sizes = {sp: n for sp, n in sizes.items() if n}
+            smallest = min(sizes.values())
+            cap = min(cap, smallest) if cap else smallest
+            print(f"balancing: every sport sampled to {cap} images")
+            if smallest < 50:
+                print(f"WARNING: the smallest sport has only {smallest} images -- balancing to that wastes the other "
+                      f"sports; add more data for it, or drop it with --include-groups")
         for sport, items in sorted(merged.items()):
-            if a.max_per_sport and len(items) > a.max_per_sport:
-                items = rng.sample(items, a.max_per_sport)
+            if cap and len(items) > cap:
+                items = rng.sample(items, cap)
             sources.append((sport, items, {}))
 
     coco = {"images": [], "annotations": [], "categories": [{"id": 1, "name": "ball"}]}
