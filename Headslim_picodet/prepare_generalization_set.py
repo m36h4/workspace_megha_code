@@ -140,7 +140,7 @@ def from_roboflow(spec, include_groups, overrides):
         flag = "" if g in include_groups or g == "ignore" else "   <- image dropped if present"
         print(f"   {cname:<24} -> {g}{flag}")
     print(f"[{name}] " + ", ".join(f"{k}: {v}" for k, v in sorted(stats.items())))
-    return [(f"{name}_{g}", items, {}) for g, items in sorted(groups.items())]
+    return [(f"{name}_{g}", items, {"_sport": g}) for g, items in sorted(groups.items())]
 
 
 def from_openimages(spec, include_groups, overrides):
@@ -198,7 +198,7 @@ def from_openimages(spec, include_groups, overrides):
         groups[g].append((p, W, H, boxes))
     print(f"\n[{name}] ball classes found: " + ", ".join(f"{k} -> {v}" for k, v in sorted(seen.items())))
     print(f"[{name}] {len(have)} images on disk; " + (", ".join(f"{k}: {v}" for k, v in sorted(stats.items())) or "none dropped"))
-    return [(f"{name}_{g}", items, {}) for g, items in sorted(groups.items())]
+    return [(f"{name}_{g}", items, {"_sport": g}) for g, items in sorted(groups.items())]
 
 
 def _split_spec(spec, n_parts):
@@ -259,6 +259,25 @@ def from_yolo(spec):
     return name, out, {}
 
 
+def dhash(path):
+    """64-bit difference hash: robust to resizing / re-encoding, so the same frame uploaded to two
+    Roboflow datasets (often at different sizes) gets (almost) the same hash."""
+    import numpy as np
+    with Image.open(path) as im:
+        g = np.asarray(im.convert("L").resize((9, 8), Image.BILINEAR), dtype=np.int16)
+    bits = (g[:, 1:] > g[:, :-1]).ravel()
+    return int("".join("1" if b else "0" for b in bits), 2)
+
+
+def _hamming_min(h, pool):
+    """smallest Hamming distance between hash h and an array of hashes (numpy uint64)"""
+    import numpy as np
+    if not len(pool):
+        return 64
+    x = np.bitwise_xor(pool, np.uint64(h))
+    return int(np.unpackbits(x.view(np.uint8).reshape(-1, 8), axis=1).sum(1).min())
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--coco", action="append", default=[], metavar="NAME=ANN.json:IMG_DIR:CAT,CAT")
@@ -272,6 +291,17 @@ def main():
     ap.add_argument("--min-image-side", type=int, default=0,
                     help="drop images whose shorter side is below this (e.g. 320 to skip 224x224 thumbnails)")
     ap.add_argument("--max-per-source", type=int, default=0, help="random sample per source (0 = all)")
+    ap.add_argument("--by-sport", action="store_true",
+                    help="merge all sources into one folder per sport (images/soccer, images/basketball, ...)")
+    ap.add_argument("--max-per-sport", type=int, default=0,
+                    help="with --by-sport: random sample per sport after merging, to balance the sports (0 = all)")
+    ap.add_argument("--no-dedupe", action="store_true",
+                    help="keep near-duplicate images (by default the same frame found in two datasets is kept once)")
+    ap.add_argument("--dup-distance", type=int, default=4,
+                    help="max Hamming distance (of 64 bits) for two images to count as duplicates")
+    ap.add_argument("--exclude-like", nargs="+", default=[], metavar="DIR",
+                    help="folders of YOUR training/validation images: generalization images that match any of "
+                         "them are dropped, so the test never contains frames the model was trained on")
     ap.add_argument("--min-box", type=float, default=3.0, help="drop ball boxes smaller than this (px, original image)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--copy", action="store_true", help="copy images instead of symlinking")
@@ -286,13 +316,62 @@ def main():
         sources += from_roboflow(s, include, overrides)
     for s in a.openimages:
         sources += from_openimages(s, include, overrides)
+    import numpy as np
+    rng = random.Random(a.seed)
+    sources = [(n, (rng.sample(it, a.max_per_source) if a.max_per_source and len(it) > a.max_per_source else it), ex)
+               for n, it, ex in sources]
+
+    # ---- drop images that match YOUR training data, then near-duplicates across all sources
+    excl = np.zeros(0, np.uint64)
+    if a.exclude_like:
+        hs = []
+        for d in a.exclude_like:
+            for dp, _, fns in os.walk(os.path.expanduser(d)):
+                for fn in fns:
+                    if fn.lower().endswith(IMG_EXT):
+                        try:
+                            hs.append(dhash(os.path.join(dp, fn)))
+                        except OSError:
+                            pass
+        excl = np.array(hs, np.uint64)
+        print(f"\nhashed {len(excl)} of your own images to exclude")
+    kept_hashes = np.zeros(0, np.uint64)
+    dedup_stats = defaultdict(lambda: [0, 0])          # source -> [matched your data, duplicate]
+    cleaned = []
+    for name, items, extra in sources:
+        keep_items = []
+        for it in items:
+            if not os.path.exists(it[0]):
+                keep_items.append(it)                    # reported as missing below
+                continue
+            h = dhash(it[0])
+            if len(excl) and _hamming_min(h, excl) <= a.dup_distance:
+                dedup_stats[name][0] += 1
+                continue
+            if not a.no_dedupe and _hamming_min(h, kept_hashes) <= a.dup_distance:
+                dedup_stats[name][1] += 1
+                continue
+            kept_hashes = np.append(kept_hashes, np.uint64(h))
+            keep_items.append(it)
+        cleaned.append((name, keep_items, extra))
+    sources = cleaned
+
+    # ---- optionally merge sources per sport and balance
+    if a.by_sport:
+        merged = defaultdict(list)
+        for name, items, extra in sources:
+            merged[extra.get("_sport", name)] += items
+        sources = []
+        for sport, items in sorted(merged.items()):
+            if a.max_per_sport and len(items) > a.max_per_sport:
+                items = rng.sample(items, a.max_per_sport)
+            sources.append((sport, items, {}))
+
     coco = {"images": [], "annotations": [], "categories": [{"id": 1, "name": "ball"}]}
     iid = aid = 0
-    rng = random.Random(a.seed)
     report = []
     for name, items, extra in sources:
-        if a.max_per_source and len(items) > a.max_per_source:
-            items = rng.sample(items, a.max_per_source)
+        extra = {k: v for k, v in extra.items() if not k.startswith("_")}
         dst_dir = os.path.join(a.out, "images", name)
         os.makedirs(dst_dir, exist_ok=True)
         n_img = n_box = n_small = n_missing = n_lowres = 0
@@ -338,6 +417,10 @@ def main():
     print(f"\n{'source':<22}{'images':>8}{'balls':>8}{'tiny dropped':>14}{'missing files':>15}  other")
     for name, ni, nb, ns, nm, extra in report:
         print(f"{name:<22}{ni:>8}{nb:>8}{ns:>14}{nm:>15}  {extra or ''}")
+    if dedup_stats:
+        print("\nremoved before sampling:  source: matched your own images / duplicate of another image")
+        for n, (m, d) in dedup_stats.items():
+            print(f"   {n}: {m} / {d}")
     print(f"\nwrote {a.out}/gen_eval.yaml, annotations.json, images/<source>/ "
           f"({len(coco['images'])} images, {len(coco['annotations'])} balls)")
 
