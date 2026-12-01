@@ -1,6 +1,6 @@
 mkdir -p gen_sets
 mkdir -p gen_sets/rugby /gen_sets/soccer /gen_sets/american_football /gen_sets/basketball
-export ROBOFLOW_API_KEY='iXXOdYQLBgQeA0ktiZTt'
+export ROBOFLOW_API_KEY=''
 pip install -U roboflow
 
 
