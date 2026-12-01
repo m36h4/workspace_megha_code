@@ -1,0 +1,11 @@
+mkdir -p gen_sets
+curl -L "https://universe.roboflow.com/ds/RACg7HNvgE?key=Frm4once3b" > r.zip && unzip -q r.zip -d gen_sets/ds1 && rm r.zip
+curl -L "https://universe.roboflow.com/ds/bk8KjdEsdS?key=wsvKkD8SWB" > r.zip && unzip -q r.zip -d gen_sets/ds2 && rm r.zip
+curl -L "https://universe.roboflow.com/ds/QkdIF6Rmt2?key=UlsTXHTR0f" > r.zip && unzip -q r.zip -d gen_sets/ds3 && rm r.zip
+curl -L "https://universe.roboflow.com/ds/Xq7GV0hu5S?key=0bWYTMa3VJ" > r.zip && unzip -q r.zip -d gen_sets/ds4 && rm r.zip
+find gen_sets -name "_annotations.coco.json"
+
+python prepare_generalization_set.py \
+    --roboflow "ds1=gen_sets/ds1" --roboflow "ds2=gen_sets/ds2" \
+    --roboflow "ds3=gen_sets/ds3" --roboflow "ds4=gen_sets/ds4" \
+    --balance --out gen_eval_4sports
