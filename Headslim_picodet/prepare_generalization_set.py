@@ -10,8 +10,10 @@ Inputs (repeat any of them):
           COCO val2017:   "coco=instances_val2017.json:val2017:sports ball"
           Open Images V7 exported to COCO with FiftyOne (see below):
                           "openimages=oi_export/labels.json:oi_export/data:Football,Rugby ball,Volleyball (Ball),Ball"
-  --roboflow "NAME=PATH"
-        a Roboflow COCO export: PATH is a split folder with _annotations.coco.json (e.g. dataset/valid),
+  --roboflow "NAME=PATH"   or just   --roboflow PATH   (NAME = folder name)
+        If NAME is a sport (basketball, soccer, american_football, rugby), the dataset is taken as
+        balls of that sport only: every box is kept, no class mapping, nothing dropped.
+        Otherwise: a Roboflow COCO export: PATH is a split folder with _annotations.coco.json (e.g. dataset/valid),
         the json itself, or the dataset root (then valid/ and test/ are used). Class names are mapped
         to sport groups with SPORT_SYNONYMS (handles duplicates like "Tennis-Ball"/"TennisBall" and
         Turkish names like "futbol topu"); each group becomes its own folder NAME_<group>, so the
@@ -47,8 +49,7 @@ Rules applied (printed per source):
   * images are kept only if they contain at least one ball of the listed classes; images with a
     crowd / group box (COCO iscrowd=1) of a ball class are dropped -- one box over many balls cannot
     be matched fairly;
-  * every remaining ball box is kept; boxes smaller than --min-box px (original image) are dropped
-    and reported, since a 1-2 px label cannot be scored meaningfully;
+  * every ball box is kept (only zero-size boxes are removed); --min-box N drops boxes under N px;
   * images are linked (not copied) unless --copy.
 Note: open datasets are not always labelled exhaustively. An unlabelled ball the model finds counts
 as a false positive, which lowers recall at FPPI=0.05 -- inspect the FP samples before concluding.
@@ -94,13 +95,22 @@ def _norm(name):
 
 
 def from_roboflow(spec, include_groups, overrides):
-    name, path = spec.split("=", 1)
+    if "=" in spec:
+        name, path = spec.split("=", 1)
+    else:                                   # just a folder: its name is the source name
+        path = spec
+        name = os.path.basename(os.path.normpath(spec))
     name = name.strip()
+    # folder named after a sport (basketball, soccer, american_football, rugby): the dataset holds
+    # only balls of that sport, so EVERY box is kept as that sport's ball -- nothing is dropped
+    folder_sport = _norm(name).replace(" ", "_")
+    folder_sport = folder_sport if folder_sport in include_groups else None
     if os.path.isdir(path) and not os.path.exists(os.path.join(path, "_annotations.coco.json")):
-        jsons = [os.path.join(path, sp, "_annotations.coco.json") for sp in ("valid", "test")]
+        # all splits: none of these images were used to train our models
+        jsons = [os.path.join(path, sp, "_annotations.coco.json") for sp in ("train", "valid", "test")]
         jsons = [j for j in jsons if os.path.exists(j)]
         if not jsons:
-            raise SystemExit(f"[{name}] no valid/ or test/ split with _annotations.coco.json under {path}")
+            raise SystemExit(f"[{name}] no train/, valid/ or test/ split with _annotations.coco.json under {path}")
     else:
         jsons = [path if path.endswith(".json") else os.path.join(path, "_annotations.coco.json")]
     syn = dict(SPORT_SYNONYMS)
@@ -116,7 +126,10 @@ def from_roboflow(spec, include_groups, overrides):
             n = _norm(c["name"])
             # unknown names: ball-like -> "unknown_ball" (image dropped, name printed so you can --map it);
             # anything else (Team A, goalie, hoop, ...) is not a ball -> ignored
-            g = syn.get(n) or ("unknown_ball" if any(k in n for k in BALL_WORDS) else "ignore")
+            if folder_sport:
+                g = folder_sport
+            else:
+                g = syn.get(n) or ("unknown_ball" if any(k in n for k in BALL_WORDS) else "ignore")
             cat_group[c["id"]] = g
             class_table[c["name"]] = g
         per_img = defaultdict(list)
@@ -139,11 +152,16 @@ def from_roboflow(spec, include_groups, overrides):
             g = max(set(b[1] for b in balls), key=[b[1] for b in balls].count)   # majority group
             groups[g].append((os.path.join(img_dir, im["file_name"]), im.get("width"), im.get("height"),
                               [b[0] for b in balls]))
-    print(f"\n[{name}] class mapping (edit with --map \"class name=group\"):")
+    if folder_sport:
+        print(f"\n[{name}] folder is a sport -> all classes counted as {folder_sport} balls:")
+    else:
+        print(f"\n[{name}] class mapping (edit with --map \"class name=group\"):")
     for cname, g in sorted(class_table.items(), key=lambda kv: (kv[1], kv[0].lower())):
         flag = "" if g in include_groups or g == "ignore" else "   <- image dropped if present"
         print(f"   {cname:<24} -> {g}{flag}")
     print(f"[{name}] " + ", ".join(f"{k}: {v}" for k, v in sorted(stats.items())))
+    if folder_sport:
+        return [(name, items, {"_sport": g}) for g, items in sorted(groups.items())]
     return [(f"{name}_{g}", items, {"_sport": g}) for g, items in sorted(groups.items())]
 
 
@@ -309,7 +327,8 @@ def main():
     ap.add_argument("--exclude-like", nargs="+", default=[], metavar="DIR",
                     help="folders of YOUR training/validation images: generalization images that match any of "
                          "them are dropped, so the test never contains frames the model was trained on")
-    ap.add_argument("--min-box", type=float, default=3.0, help="drop ball boxes smaller than this (px, original image)")
+    ap.add_argument("--min-box", type=float, default=0.0,
+                    help="drop ball boxes smaller than this (px, original image); default 0 = keep every ball")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--copy", action="store_true", help="copy images instead of symlinking")
     ap.add_argument("--out", default="gen_eval")
@@ -414,7 +433,7 @@ def main():
             if min(W, H) < a.min_image_side:
                 n_lowres += 1
                 continue
-            keep = [b for b in boxes if min(b[2], b[3]) >= a.min_box]
+            keep = [b for b in boxes if min(b[2], b[3]) > 0 and min(b[2], b[3]) >= a.min_box]   # only empty boxes go
             n_small += len(boxes) - len(keep)
             if not keep:
                 continue
