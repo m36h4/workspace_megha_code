@@ -1,0 +1,19 @@
+python - <<'EOF'
+import json, glob, os, yaml
+for d in sorted(glob.glob(os.path.expanduser("~/Small_strride_libreyolo_picodet/runs/train/*")) +
+                glob.glob(os.path.expanduser("~/Headslim_picodet/runs/train/*"))):
+    m = os.path.join(d, "metrics.jsonl")
+    if not os.path.exists(m):
+        continue
+    rows = [json.loads(l) for l in open(m) if l.strip()]
+    val = [r for r in rows if r.get("validated") and r.get("current_metric") is not None]
+    cfg = {}
+    try: cfg = yaml.safe_load(open(os.path.join(d, "train_config.yaml"))) or {}
+    except Exception: pass
+    if val:
+        b = max(val, key=lambda r: r["current_metric"])
+        print(f"{d.split('/runs/train/')[-1]:28s} best {b.get('current_metric_name','metric')}={b['current_metric']:.4f} "
+              f"@ epoch {b['epoch']:>3} / {rows[-1]['epoch']:>3} | epochs={cfg.get('epochs')} lr0={cfg.get('lr0')} batch={cfg.get('batch')}")
+    else:
+        print(f"{d.split('/runs/train/')[-1]:28s} no validation entries")
+EOF
