@@ -3,21 +3,6 @@ mkdir -p gen_sets/rugby /gen_sets/soccer /gen_sets/american_football /gen_sets/b
 export ROBOFLOW_API_KEY=''
 pip install -U roboflow
 
-,
-
-As per your suggestion, we are sharing three models based on Exp-2.1.1:
-
-1. a1: wider channels (128/256), 6 backbone blocks instead of 10, channels in multiples of 32, SE only in the last two blocks (untrained)
-2. a3: wider channels (64/256), 6 backbone blocks instead of 10, channels in multiples of 32, SE only in the last two blocks (untrained)
-3. Exp-2.1.1 fine-tuned with generalization augmentation, same structure (trained)
-
-Could you please share the processing time of these models, as well as the SE variants shared earlier, on the target hardware? Could you also let us know whether the last NanoDet-Plus model ran successfully on the hardware?
-
-Based on the results, could you please let us know which configurations would be suitable for Release 2?
-
-Thank you.
-
-
 roboflow download -f coco -l ./gen_sets/rugby retailpoc/rugby-ball-ptzpt-gy6qf/1
 roboflow download -f coco -l ./gen_sets/soccer retailpoc/soccernet-1ae2v-hyfia/1
 roboflow download -f coco -l ./gen_sets/american_football retailpoc/football-detector-xohoz-fz4lq/1
