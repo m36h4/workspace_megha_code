@@ -1,0 +1,25 @@
+# Conda environment for the Ball Detection Release 2 code (PicoDet and evaluation scripts).
+# Tested channel: conda-forge (Miniforge). CUDA 12.8 build of PyTorch.
+#
+#   conda env create -f environment.yml
+#   conda activate ball_det
+#
+name: ball_det
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - numpy<2
+  - pyyaml
+  - pillow
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch==2.7.1
+      - torchvision==0.22.1
+      - opencv-python
+      - pycocotools
+      - onnx>=1.14
+      - onnxruntime>=1.16
+      - torchinfo
+      - libreyolo
