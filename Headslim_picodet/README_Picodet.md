@@ -66,6 +66,27 @@ The repository contains three experiment configurations:
 | `picodet_esnet_wide_network.py --variant 5.1` | Wide ESNet with stage channels 128 / 256, SE in the last 2 blocks and two detection levels |
 | `picodet_esnet_wide_network.py --variant 5.2` | Wide ESNet with stage channels 64 / 256, SE in the last 2 blocks and two detection levels |
 
+## Environment Setup
+
+The environment uses Python 3.10 and the CUDA 12.8 build of PyTorch.
+
+Create the environment with conda:
+
+```bash
+conda env create -f environment.yml
+conda activate ball_det
+```
+
+Or install with pip:
+
+```bash
+pip install -r requirements.txt
+```
+
+For a CPU-only machine, remove the `--extra-index-url` line from the requirements before installing.
+
+Run all commands from the `Picodet_src_code` folder.
+
 ## Dataset
 
 The models use the COCO annotation format.
