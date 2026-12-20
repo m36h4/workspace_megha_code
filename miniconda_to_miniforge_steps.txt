@@ -1,0 +1,111 @@
+MINICONDA -> MINIFORGE (NO DEFAULTS) - COPY/PASTE STEPS
+=========================================================
+Keep Miniconda until the new env is tested. Repeat on the Jersey machine.
+Do not copy the old env folder or spec-file.txt (they carry "defaults" builds).
+Install everything under /home. Do not put large files in /tmp or /var/tmp.
+
+
+STEP 1: EXPORT FROM THE MINICONDA ENV
+-------------------------------------
+conda activate libreyolo_gpu
+python --version
+pip freeze > ~/env_backup/requirements_export.txt
+conda list --show-channel-urls | grep -v -E "pypi|^#" > ~/env_backup/conda_pkgs.txt
+
+# Open conda_pkgs.txt. Besides python and base libs (openssl, sqlite, libffi...),
+# note any real package you installed with conda (e.g. ffmpeg). Add it in STEP 3.
+cat ~/env_backup/conda_pkgs.txt
+
+
+STEP 2: INSTALL MINIFORGE UNDER /HOME
+-------------------------------------
+df -h ~
+cd ~
+wget https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+bash Miniforge3-Linux-x86_64.sh -b -p ~/miniforge3
+~/miniforge3/bin/conda init bash
+source ~/.bashrc
+which conda
+
+# If "which conda" still shows ~/miniconda3, the old block in ~/.bashrc is winning.
+# Open a new terminal, or use ~/miniforge3/bin/conda directly until Miniconda is removed.
+
+
+STEP 3: CREATE THE ENV (CONDA-FORGE ONLY)
+-----------------------------------------
+# Replace 3.12 with the exact Python version from STEP 1 (e.g. 3.12.7).
+mamba create -n libreyolo_gpu_mf -c conda-forge --override-channels python=3.12 pip
+conda activate libreyolo_gpu_mf
+
+# If STEP 1 showed extra conda packages, add them to the create line above.
+
+
+STEP 4: INSTALL THE PIP PACKAGES
+--------------------------------
+cd ~/env_backup
+grep -v -E "@ file|^-e |paddledet|anaconda|^torch|^triton|^nvidia-|^cuda-" requirements_export.txt > requirements_mf.txt
+
+# Check the CUDA version in the top-right corner of nvidia-smi
+nvidia-smi
+
+# CUDA 12.8 driver (A6000 machine):
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
+
+# CUDA 13.0 driver (old machine) - use this instead of the line above:
+# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu130
+
+pip install -r requirements_mf.txt --no-deps
+
+# If you get "libGL.so.1: cannot open shared object file":
+# pip uninstall -y opencv-python opencv-python-headless
+# pip install opencv-python-headless==5.0.0.93 --no-deps
+
+# PaddleDetection was a source install. If still needed:
+# git clone https://github.com/PaddlePaddle/PaddleDetection.git
+# cd PaddleDetection && pip install -e . --no-deps
+
+
+STEP 5: VERIFY NO DEFAULTS
+--------------------------
+conda config --show channels
+conda list --show-channel-urls | grep -v -E "conda-forge|pypi|^#"
+grep -l "repo.anaconda.com" $CONDA_PREFIX/conda-meta/*.json
+python -c "import torch, cv2; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), cv2.__version__)"
+
+# Expected:
+#   channels  -> only conda-forge
+#   2nd and 3rd commands -> no output
+#   python -> torch version ending +cu128 (or +cu130), CUDA version, True
+
+# Then run a short training test. On a single-GPU machine use device 0 and a smaller batch:
+#   --device 0
+
+
+STEP 6: REMOVE MINICONDA (ONLY AFTER THE TEST PASSES)
+-----------------------------------------------------
+conda deactivate
+~/miniconda3/bin/conda init --reverse bash
+rm -rf ~/miniconda3
+rm -f ~/Miniconda3-latest-Linux-x86_64.sh
+
+# Open a new terminal and confirm:
+which conda
+conda info | grep -i "base environment"
+
+
+OPTIONAL: LICENSE LIST OF PIP PACKAGES
+--------------------------------------
+pip install pip-licenses
+pip-licenses --format=markdown > ~/env_backup/licenses.md
+
+
+TROUBLESHOOTING
+---------------
+# "No space left on device" while installing: check which volume is full
+df -h ~
+
+# "NVIDIA driver on your system is too old": torch build is newer than the driver.
+# Reinstall the torch trio from the cu index matching nvidia-smi.
+
+# "invalid device ordinal": the script asks for a GPU that does not exist.
+# Use --device 0 on a one-GPU machine and: echo $CUDA_VISIBLE_DEVICES (should be empty or 0)
